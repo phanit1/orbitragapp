@@ -1,12 +1,15 @@
 import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Session } from '@supabase/supabase-js';
-import { supabase } from './supabase';
+import ReactMarkdown from 'react-markdown';
+import remarkGfm from 'remark-gfm';
+import GitHubIcon from '@mui/icons-material/GitHub';
 import { api, uploadDocument } from './api';
 import './styles.css';
 
 type Msg = { id: string; role: 'user' | 'assistant'; content: string };
-type Conv = { id: string; title: string; updated_at: string };
+type ChatResponse = Msg & { conversation_title?: string };
+type ChatMode = 'normal' | 'document' | 'github';
+type Conv = { id: string; title: string; mode?: ChatMode; updated_at: string };
 type Me = { email: string; profile: { full_name: string; role: string } | null; github?: { github_login: string } };
 type UploadedDocument = { id: string; filename: string; chunk_count?: number; created_at?: string };
 
@@ -22,12 +25,32 @@ function Auth() {
     event.preventDefault();
     setBusy(true);
     setError('');
-    const result = signup
-      ? await supabase.auth.signUp({ email, password, options: { data: { full_name: name } } })
-      : await supabase.auth.signInWithPassword({ email, password });
-    setBusy(false);
-    if (result.error) setError(result.error.message);
-    else if (signup) setError('Check your email to confirm your account.');
+    try {
+      const resp = signup
+        ? await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, name }) })
+        : await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+      const raw = await resp.text();
+      let data: { detail?: string; message?: string; access_token?: string } = {};
+      try {
+        data = raw ? JSON.parse(raw) : {};
+      } catch {
+        data = { detail: raw || `Authentication request failed (HTTP ${resp.status}).` };
+      }
+      setBusy(false);
+      if (!resp.ok) {
+        setError(data.detail || data.message || 'Authentication failed');
+        return;
+      }
+      if (!data.access_token) {
+        setError('Authentication succeeded but the server did not return an access token.');
+        return;
+      }
+      localStorage.setItem('access_token', data.access_token);
+      window.location.reload();
+    } catch (err) {
+      setBusy(false);
+      setError(err instanceof Error ? err.message : 'Authentication failed');
+    }
   };
 
   return (
@@ -71,15 +94,9 @@ function Auth() {
 }
 
 function App() {
-  const [session, setSession] = useState<Session | null>(null);
-
-  useEffect(() => {
-    supabase.auth.getSession().then(({ data }) => setSession(data.session));
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, nextSession) => setSession(nextSession));
-    return () => { void subscription.unsubscribe(); };
-  }, []);
-
-  return session ? <Workspace /> : <Auth />;
+  const [token, setToken] = useState<string | null>(localStorage.getItem('access_token'));
+  useEffect(() => { setToken(localStorage.getItem('access_token')); }, []);
+  return token ? <Workspace /> : <Auth />;
 }
 
 function Workspace() {
@@ -110,8 +127,8 @@ function Workspace() {
   }, [active]);
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth' }); }, [messages]);
 
-  const makeConversation = async () => {
-    const conversation = await api<Conv>('/conversations', { method: 'POST', body: JSON.stringify({}) });
+  const makeConversation = async (mode: ChatMode = 'normal') => {
+    const conversation = await api<Conv>('/conversations', { method: 'POST', body: JSON.stringify({ mode }) });
     setConvs((items) => [conversation, ...items]);
     setActive(conversation.id);
     setMessages([]);
@@ -123,25 +140,26 @@ function Workspace() {
     if (!text.trim() || loading) return;
 
     const value = text.trim();
+    const pendingMessageId = `pending-${Date.now()}`;
     setText('');
-    setMessages((items) => [...items, { id: 'tmp', role: 'user', content: value }]);
+    setMessages((items) => [...items, { id: pendingMessageId, role: 'user', content: value }]);
     setLoading(true);
 
     try {
       const conversation = active ? undefined : await makeConversation();
       const conversationId = active || conversation?.id;
       if (!conversationId) throw new Error('Could not start a conversation. Please check the backend server.');
-      const answer = await api<Msg>('/chat', {
+      const answer = await api<ChatResponse>('/chat', {
         method: 'POST',
         body: JSON.stringify({ conversation_id: conversationId, message: value })
       });
-      setMessages((items) => [...items.filter((message) => message.id !== 'tmp'), answer]);
+      setMessages((items) => [...items, answer]);
       setConvs((items) => items.map((conversationItem) => (
-        conversationItem.id === conversationId ? { ...conversationItem, title: value.slice(0, 60) } : conversationItem
+        conversationItem.id === conversationId ? { ...conversationItem, title: answer.conversation_title || conversationItem.title } : conversationItem
       )));
     } catch (error) {
       setMessages((items) => [
-        ...items.filter((message) => message.id !== 'tmp'),
+        ...items,
         { id: 'err', role: 'assistant', content: `Sorry, ${error instanceof Error ? error.message : 'the request failed'}` }
       ]);
     } finally {
@@ -158,21 +176,31 @@ function Workspace() {
     }
   };
 
-  const logout = () => { void supabase.auth.signOut(); };
+  const logout = () => {
+    localStorage.removeItem('access_token');
+    window.location.reload();
+  };
+
+  const activeMode: ChatMode = convs.find((conversation) => conversation.id === active)?.mode || 'normal';
+  const chatModes: ChatMode[] = ['normal', 'document', 'github'];
 
   return (
     <div className="layout">
       <aside>
         <div className="brand"><i>*</i>orbit</div>
-        <button className="new" onClick={makeConversation}>+ New conversation</button>
-        <small className="section-label">RECENT</small>
-        <nav>
-          {convs.map((conversation) => (
-            <button key={conversation.id} className={active === conversation.id && !admin ? 'selected' : ''} onClick={() => { setAdmin(false); setActive(conversation.id); }}>
-              o <span>{conversation.title}</span>
-            </button>
-          ))}
-        </nav>
+        <div className="session-list">
+        {chatModes.map((mode) => (
+          <div className="conversation-group" key={mode}>
+            <nav>
+              {convs.filter((conversation) => (conversation.mode || 'normal') === mode).map((conversation) => (
+                <button key={conversation.id} className={active === conversation.id && !admin ? 'selected' : ''} onClick={() => { setAdmin(false); setActive(conversation.id); }}>
+                  <ModeIcon mode={mode} /><span>{conversation.title}</span>
+                </button>
+              ))}
+            </nav>
+          </div>
+        ))}
+        </div>
         <div className="side-bottom">
           <button className="github" onClick={github}>
             o <span><b>{me?.github ? 'GitHub connected' : 'Connect GitHub'}</b><small>{me?.github ? `@${me.github.github_login}` : 'Import repositories'}</small></span> &gt;
@@ -189,23 +217,27 @@ function Workspace() {
           <button onClick={() => setAdmin(!admin)}>{admin ? 'Open chat' : 'Admin dashboard'}</button>
         </header>
         {admin ? <Admin me={me} github={github} /> : (
-          <section className="chat">
-            <div className="welcome">
-              <div>*</div>
-              <h2>What can I help you build?</h2>
-              <p>Ask about a connected repository, uploaded document, or project task.</p>
-            </div>
-            <div className="suggest">
-              <button onClick={() => setText('Summarize the latest changes in my project')}>Summarize latest changes</button>
-              <button onClick={() => setText('Explain the uploaded document')}>Explain uploaded document</button>
-              <button onClick={() => setText('Review recent code for issues')}>Review code for issues</button>
-            </div>
-            <DocumentUpload />
+          <section className={`chat${messages.length > 0 || loading ? ' has-messages' : ''}`}>
+            {messages.length === 0 && !loading && <>
+              <div className="welcome">
+                <div>*</div>
+                <h2>What can I help you build?</h2>
+                <p>{activeMode === 'document' ? 'Ask questions about your uploaded documents.' : activeMode === 'github' ? 'Ask questions about your connected GitHub repositories.' : 'Ask general project and engineering questions.'}</p>
+              </div>
+              <div className="suggest">
+                <button onClick={() => setText('Summarize the latest changes in my project')}>Summarize latest changes</button>
+                <button onClick={() => setText('Explain the uploaded document')}>Explain uploaded document</button>
+                <button onClick={() => setText('Review recent code for issues')}>Review code for issues</button>
+              </div>
+            </>}
+            {activeMode === 'document' && <DocumentUpload />}
             <div className="messages">
               {messages.map((message) => (
                 <article key={message.id} className={message.role}>
                   <i>{message.role === 'user' ? initials(me?.profile?.full_name || me?.email) : '*'}</i>
-                  <div>{message.content}</div>
+                  {message.role === 'assistant' ? (
+                    <div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div>
+                  ) : <div>{message.content}</div>}
                 </article>
               ))}
               {loading && <article className="assistant"><i>*</i><div className="typing">Orbit is thinking<span>...</span></div></article>}
@@ -277,6 +309,12 @@ function DocumentUpload() {
       {status && <small className="upload-status">{status}</small>}
     </div>
   );
+}
+
+function ModeIcon({ mode }: { mode: ChatMode }) {
+  if (mode === 'normal') return <svg className="mode-icon normal" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5.5h14v10H9l-4 3v-13Z" /></svg>;
+  if (mode === 'document') return <svg className="mode-icon document" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6V3Zm8 0v5h5M12 17V10m0 0-3 3m3-3 3 3" /></svg>;
+  return <GitHubIcon className="mode-icon github" aria-hidden="true" />;
 }
 
 function Admin({ me, github }: { me: Me | null; github: () => void }) {
