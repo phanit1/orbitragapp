@@ -20,12 +20,9 @@ from typing import Literal
 
 class Settings(BaseSettings):
     model_config = SettingsConfigDict(env_file='.env', extra='ignore')
-    # Supabase settings are optional when migrating fully to MongoDB
-    supabase_url: str | None = None
-    supabase_secret_key: str | None = None
-    # MongoDB Atlas connection URI and database name (for data storage)
-    mongodb_uri: str | None = None
-    mongodb_db: str | None = None
+    # MongoDB Atlas connection URI and database name (required for data storage)
+    mongodb_uri: str
+    mongodb_db: str
     # JWT secret for issuing and verifying tokens
     jwt_secret: str
     gemini_api_key: str; gemini_model: str = 'gemini-3.6-flash'
@@ -56,51 +53,20 @@ def create_access_token(data: dict, expires_delta: timedelta | None = None) -> s
     to_encode.update({"exp": expire})
     return jwt.encode(to_encode, settings.jwt_secret, algorithm=JWT_ALGORITHM)
 
-class SupabaseRest:
-    """REST client that supports Supabase's current sb_secret API keys."""
-    def __init__(self, url: str, secret_key: str):
-        self.url = url.rstrip('/')
-        self.headers = {'apikey': secret_key, 'Content-Type': 'application/json'}
-    def request(self, method: str, path: str, *, params=None, json=None, headers=None, jwt: str | None = None):
-        request_headers = {**self.headers, **(headers or {})}
-        if jwt: request_headers['Authorization'] = f'Bearer {jwt}'
-        response = httpx.request(method, self.url + path, params=params, json=json, headers=request_headers, timeout=15)
-        if not response.is_success:
-            try:
-                error = response.json()
-            except Exception:
-                error = {}
-            message = str(error.get('message') or '')
-            code = str(error.get('code') or '')
-            if response.status_code in {401, 403} or code == '42501' or 'row-level security policy' in message.lower() or 'jwt has expired' in message.lower():
-                raise HTTPException(401, 'Your session has expired')
-            raise HTTPException(502, f'Supabase request failed: {response.text[:180]}')
-        return response.json() if response.content else None
-    def select(self, table: str, *, columns='*', filters=None, order=None, limit=None, jwt: str | None = None):
-        params = {'select': columns, **(filters or {})}
-        if order: params['order'] = order
-        if limit: params['limit'] = str(limit)
-        return self.request('GET', f'/rest/v1/{table}', params=params, jwt=jwt)
-    def one(self, table: str, *, columns='*', filters=None, jwt: str | None = None):
-        rows = self.select(table, columns=columns, filters=filters, limit=1, jwt=jwt)
-        return rows[0] if rows else None
-    def insert(self, table: str, data: dict, *, jwt: str | None = None):
-        return self.request('POST', f'/rest/v1/{table}', json=data, headers={'Prefer':'return=representation'}, jwt=jwt)[0]
-    def insert_many(self, table: str, data: list[dict], *, jwt: str | None = None):
-        return self.request('POST', f'/rest/v1/{table}', json=data, headers={'Prefer':'return=minimal'}, jwt=jwt)
-    def update(self, table: str, data: dict, *, filters: dict, jwt: str | None = None):
-        return self.request('PATCH', f'/rest/v1/{table}', params=filters, json=data, headers={'Prefer':'return=representation'}, jwt=jwt)
-    def upsert(self, table: str, data: dict, *, conflict: str, jwt: str | None = None):
-        return self.request('POST', f'/rest/v1/{table}', params={'on_conflict':conflict}, json=data, headers={'Prefer':'resolution=merge-duplicates,return=representation'}, jwt=jwt)
-
-# Prefer MongoDB for data storage if configured, otherwise fall back to Supabase REST
 from .db_mongo import MongoDB
 
-if settings.mongodb_uri and settings.mongodb_db:
-    db = MongoDB(settings.mongodb_uri, settings.mongodb_db)
-else:
-    db = SupabaseRest(settings.supabase_url, settings.supabase_secret_key)
-app = FastAPI(title='Orbit API')
+db = MongoDB(settings.mongodb_uri, settings.mongodb_db)
+
+
+class ApiSuccessResponse(JSONResponse):
+    """Wrap every JSON endpoint result in the shared API success envelope."""
+    def render(self, content) -> bytes:
+        if isinstance(content, dict) and 'success' in content:
+            return super().render(content)
+        return super().render({'success': True, 'data': content})
+
+
+app = FastAPI(title='Orbit API', default_response_class=ApiSuccessResponse)
 app.add_middleware(CORSMiddleware, allow_origins=[settings.frontend_url], allow_credentials=True, allow_methods=['*'], allow_headers=['*'])
 logger = logging.getLogger("uvicorn.error")
 
@@ -123,11 +89,14 @@ async def log_api_request(request: Request, call_next):
     return response
 
 
-def api_error(status_code: int, message: str, request: Request, *, code: str) -> JSONResponse:
+def api_error(status_code: int, message: str, request: Request, *, code: str, details: list[dict] | None = None) -> JSONResponse:
     request_id = getattr(request.state, 'request_id', request.headers.get('X-Request-ID', 'unavailable'))
+    error = {'code': code, 'message': message, 'request_id': request_id}
+    if details:
+        error['details'] = details
     return JSONResponse(
         status_code=status_code,
-        content={'detail': message, 'error': {'code': code, 'message': message, 'request_id': request_id}},
+        content={'success': False, 'error': error},
     )
 
 
@@ -143,7 +112,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
     errors = exc.errors()
     message = errors[0].get('msg', 'Invalid request.') if errors else 'Invalid request.'
     logger.warning('Validation error request_id=%s method=%s path=%s errors=%s', getattr(request.state, 'request_id', 'unavailable'), request.method, request.url.path, errors)
-    return api_error(422, message, request, code='validation_error')
+    return api_error(422, message, request, code='validation_error', details=errors)
 
 
 @app.exception_handler(Exception)
@@ -251,6 +220,18 @@ def document_context(user_id: str, question: str, jwt: str) -> str:
     relevant = [item for item in ranked[:5] if any(term in item['content'].lower() for term in terms)]
     if not relevant: return 'No relevant uploaded document excerpts were found.'
     return '\n\n'.join(f"[Document: {names.get(item['document_id'], 'upload')}]\n{item['content']}" for item in relevant)
+@app.get('/')
+def service_description():
+    """Describe the backend service for browsers, load balancers, and API clients."""
+    return {
+        'service': 'Orbit API',
+        'description': 'Backend service for Orbit AI Workspace. It provides authentication, MongoDB Atlas-backed conversations and documents, GitHub integration, and Gemini-powered chat.',
+        'storage': 'MongoDB Atlas',
+        'health': '/api/health',
+        'documentation': '/docs',
+    }
+
+
 @app.get('/api/health')
 def health(): return {'ok': True}
 @app.get('/api/debug/model')
@@ -267,17 +248,10 @@ def debug_model_root():
 
 @app.get('/api/debug/storage')
 def debug_storage():
-    """Debug endpoint to report storage backend and MongoDB collections when available."""
+    """Debug endpoint to report the configured MongoDB database and collections."""
     try:
-        # If db has attribute `db` it's our MongoDB wrapper instance
-        if hasattr(db, 'db'):
-            try:
-                cols = db.db.list_collection_names()
-            except Exception as e:
-                cols = f'error: {e}'
-            return {'storage': 'mongodb', 'mongodb_db': settings.mongodb_db, 'collections': cols}
-        else:
-            return {'storage': 'supabase', 'supabase_url': settings.supabase_url}
+        cols = db.db.list_collection_names()
+        return {'storage': 'mongodb', 'mongodb_db': settings.mongodb_db, 'collections': cols}
     except Exception as e:
         raise HTTPException(500, f'Debug storage check failed: {e}')
 @app.get('/api/me')

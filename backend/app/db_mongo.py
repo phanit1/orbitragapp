@@ -13,7 +13,7 @@ def _parse_filters(filters: Optional[Dict[str, str]]) -> Dict[str, Any]:
         return {}
     q = {}
     for k, v in filters.items():
-        # support Supabase-style eq.<value> filters
+        # Convert the API's eq.<value> filter convention to MongoDB values.
         val = v[3:] if isinstance(v, str) and v.startswith('eq.') else v
         # map `id` filter to MongoDB _id (ObjectId)
         if k == 'id':

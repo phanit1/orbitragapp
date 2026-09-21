@@ -2,7 +2,16 @@ import { ChangeEvent, FormEvent, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
+import AdminPanelSettingsOutlinedIcon from '@mui/icons-material/AdminPanelSettingsOutlined';
+import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
+import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome';
+import ChatBubbleOutlineIcon from '@mui/icons-material/ChatBubbleOutline';
+import ChevronRightIcon from '@mui/icons-material/ChevronRight';
+import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import GitHubIcon from '@mui/icons-material/GitHub';
+import LogoutIcon from '@mui/icons-material/Logout';
+import SendIcon from '@mui/icons-material/Send';
+import UploadFileIcon from '@mui/icons-material/UploadFile';
 import { api, uploadDocument } from './api';
 import './styles.css';
 
@@ -30,17 +39,20 @@ function Auth() {
         ? await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, name }) })
         : await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
       const raw = await resp.text();
-      let data: { detail?: string; message?: string; access_token?: string } = {};
+      let payload: { success?: boolean; data?: { access_token?: string }; error?: { code?: string; message?: string; request_id?: string }; detail?: string; message?: string } = {};
       try {
-        data = raw ? JSON.parse(raw) : {};
+        payload = raw ? JSON.parse(raw) : {};
       } catch {
-        data = { detail: raw || `Authentication request failed (HTTP ${resp.status}).` };
+        payload = { detail: raw || `Authentication request failed (HTTP ${resp.status}).` };
       }
       setBusy(false);
       if (!resp.ok) {
-        setError(data.detail || data.message || 'Authentication failed');
+        const error = payload.error;
+        const context = [error?.code, error?.request_id ? `request ${error.request_id}` : undefined].filter(Boolean).join(', ');
+        setError(`${error?.message || payload.detail || payload.message || 'Authentication failed'}${context ? ` (${context})` : ''}`);
         return;
       }
+      const data = payload.data || {};
       if (!data.access_token) {
         setError('Authentication succeeded but the server did not return an access token.');
         return;
@@ -56,7 +68,7 @@ function Auth() {
   return (
     <main className="auth">
       <section className="intro">
-        <div className="brand"><i>*</i>orbit</div>
+        <div className="brand"><AutoAwesomeIcon className="brand-mark" />orbit</div>
         <div>
           <small>YOUR AI WORKSPACE</small>
           <h1>Build with<br /><em>clarity.</em></h1>
@@ -86,7 +98,7 @@ function Auth() {
             <input required minLength={6} type="password" value={password} onChange={(event) => setPassword(event.target.value)} placeholder="Password" />
           </label>
           {error && <div className="notice">{error}</div>}
-          <button className="primary" disabled={busy}>{busy ? 'Please wait...' : signup ? 'Create account ->' : 'Sign in ->'}</button>
+          <button className="primary" disabled={busy}>{busy ? 'Please wait...' : <>{signup ? 'Create account' : 'Sign in'} <ArrowForwardIcon fontSize="small" /></>}</button>
         </form>
       </section>
     </main>
@@ -187,7 +199,7 @@ function Workspace() {
   return (
     <div className="layout">
       <aside>
-        <div className="brand"><i>*</i>orbit</div>
+        <div className="brand"><AutoAwesomeIcon className="brand-mark" />orbit</div>
         <div className="session-list">
         {chatModes.map((mode) => (
           <div className="conversation-group" key={mode}>
@@ -203,24 +215,26 @@ function Workspace() {
         </div>
         <div className="side-bottom">
           <button className="github" onClick={github}>
-            o <span><b>{me?.github ? 'GitHub connected' : 'Connect GitHub'}</b><small>{me?.github ? `@${me.github.github_login}` : 'Import repositories'}</small></span> &gt;
+            <GitHubIcon className="sidebar-icon github-logo" />
+            <span><b>{me?.github ? 'GitHub connected' : 'Connect GitHub'}</b><small>{me?.github ? `@${me.github.github_login}` : 'Import repositories'}</small></span>
+            <ChevronRightIcon className="sidebar-icon" fontSize="small" />
           </button>
           <button className="account" onClick={() => setAdmin(!admin)}>
-            <b>{initials(me?.profile?.full_name || me?.email)}</b><span><strong>{me?.profile?.full_name || me?.email}</strong><small>{admin ? 'Admin console' : 'Workspace settings'}</small></span> v
+            <b>{initials(me?.profile?.full_name || me?.email)}</b><span><strong>{me?.profile?.full_name || me?.email}</strong><small>{admin ? 'Admin console' : 'Workspace settings'}</small></span><ExpandMoreIcon className="sidebar-icon" fontSize="small" />
           </button>
-          <button className="logout" onClick={logout}>Sign out</button>
+          <button className="logout" onClick={logout}><LogoutIcon fontSize="small" /> Sign out</button>
         </div>
       </aside>
       <main className="content">
         <header>
           <span>Workspace / <b>{admin ? 'Admin console' : 'Conversations'}</b></span>
-          <button onClick={() => setAdmin(!admin)}>{admin ? 'Open chat' : 'Admin dashboard'}</button>
+          <button onClick={() => setAdmin(!admin)}>{admin ? <><ChatBubbleOutlineIcon fontSize="small" /> Open chat</> : <><AdminPanelSettingsOutlinedIcon fontSize="small" /> Admin dashboard</>}</button>
         </header>
         {admin ? <Admin me={me} github={github} /> : (
           <section className={`chat${messages.length > 0 || loading ? ' has-messages' : ''}`}>
             {messages.length === 0 && !loading && <>
               <div className="welcome">
-                <div>*</div>
+                <div><AutoAwesomeIcon /></div>
                 <h2>What can I help you build?</h2>
                 <p>{activeMode === 'document' ? 'Ask questions about your uploaded documents.' : activeMode === 'github' ? 'Ask questions about your connected GitHub repositories.' : 'Ask general project and engineering questions.'}</p>
               </div>
@@ -234,13 +248,13 @@ function Workspace() {
             <div className="messages">
               {messages.map((message) => (
                 <article key={message.id} className={message.role}>
-                  <i>{message.role === 'user' ? initials(me?.profile?.full_name || me?.email) : '*'}</i>
+                  <i>{message.role === 'user' ? initials(me?.profile?.full_name || me?.email) : <AutoAwesomeIcon fontSize="small" />}</i>
                   {message.role === 'assistant' ? (
                     <div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div>
                   ) : <div>{message.content}</div>}
                 </article>
               ))}
-              {loading && <article className="assistant"><i>*</i><div className="typing">Orbit is thinking<span>...</span></div></article>}
+              {loading && <article className="assistant"><i><AutoAwesomeIcon fontSize="small" /></i><div className="typing">Orbit is thinking<span>...</span></div></article>}
               <div ref={bottom} />
             </div>
             <form className="composer" onSubmit={send}>
@@ -256,7 +270,7 @@ function Workspace() {
                 placeholder="Message Orbit..."
                 rows={1}
               />
-              <button disabled={loading} title="Send">^</button>
+              <button disabled={loading} title="Send message" aria-label="Send message"><SendIcon fontSize="small" /></button>
             </form>
             <p className="disclaimer">Orbit may make mistakes. Check important information.</p>
           </section>
@@ -301,7 +315,7 @@ function DocumentUpload() {
     <div className="documents">
       <input ref={input} type="file" onChange={onFile} accept=".pdf,.docx,.txt,.md,.csv,.json,.py,.js,.ts,.html,.css" />
       <button type="button" className="upload-button" disabled={uploading} onClick={() => input.current?.click()}>
-        {uploading ? 'Indexing...' : 'Upload document'}
+        <UploadFileIcon fontSize="small" /> {uploading ? 'Indexing...' : 'Upload document'}
       </button>
       <div className="document-list">
         {documents.slice(0, 4).map((document) => <span key={document.id} className="document-chip">{document.filename}</span>)}
@@ -312,8 +326,8 @@ function DocumentUpload() {
 }
 
 function ModeIcon({ mode }: { mode: ChatMode }) {
-  if (mode === 'normal') return <svg className="mode-icon normal" viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5.5h14v10H9l-4 3v-13Z" /></svg>;
-  if (mode === 'document') return <svg className="mode-icon document" viewBox="0 0 24 24" aria-hidden="true"><path d="M6 3h8l4 4v14H6V3Zm8 0v5h5M12 17V10m0 0-3 3m3-3 3 3" /></svg>;
+  if (mode === 'normal') return <ChatBubbleOutlineIcon className="mode-icon normal" aria-hidden="true" />;
+  if (mode === 'document') return <UploadFileIcon className="mode-icon document" aria-hidden="true" />;
   return <GitHubIcon className="mode-icon github" aria-hidden="true" />;
 }
 
@@ -322,7 +336,7 @@ function Admin({ me, github }: { me: Me | null; github: () => void }) {
     <section className="admin">
       <div className="admin-title">
         <div><small>ADMIN CONSOLE</small><h2>Workspace overview</h2><p>Manage your team, repository access, and activity.</p></div>
-        <button className="primary" onClick={() => alert('Invite flow is ready to connect to your email provider.')}>Invite member -&gt;</button>
+        <button className="primary" onClick={() => alert('Invite flow is ready to connect to your email provider.')}>Invite member <ArrowForwardIcon fontSize="small" /></button>
       </div>
       <div className="stats">
         <Card label="TEAM MEMBERS" value="1" sub="Start inviting your team" />
