@@ -94,6 +94,8 @@ Open the frontend URL shown by Vite (usually `http://localhost:5173`) and the ba
 	- `GOOGLE_API_KEY` or other Gemini credentials used by the backend
 	- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` — for OAuth (optional)
 	- `DATABASE_URL` — optional if using external Postgres
+	- `MONGODB_URI` — optional MongoDB Atlas connection URI (when using MongoDB for storage)
+	- `MONGODB_DB` — optional MongoDB database name
 
 - `frontend/.env` (example keys)
 	- `VITE_SUPABASE_URL`

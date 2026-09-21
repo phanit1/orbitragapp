@@ -1,0 +1,12 @@
+fastapi==0.99.1
+uvicorn[standard]==0.22.0
+httpx==0.24.1
+pydantic-settings==1.0.3
+passlib[bcrypt]==1.7.4
+PyJWT==2.8.0
+python-multipart==0.0.6
+pypdf==3.8.1
+python-docx==0.8.12
+google-genai==0.7.0
+pymongo==4.4.0
+itsdangerous==2.1.2
