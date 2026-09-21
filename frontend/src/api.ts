@@ -1,4 +1,4 @@
-const base = import.meta.env.VITE_API_URL || 'http://localhost:8000/api';
+export const API_BASE = import.meta.env.VITE_API_URL || (import.meta.env.DEV ? 'http://localhost:8000/api' : '/api');
 
 type ApiEnvelope<T> = { success: boolean; data?: T; error?: { code?: string; message?: string; request_id?: string; details?: unknown } };
 
@@ -28,7 +28,7 @@ export async function api<T>(path:string, init:RequestInit = {}):Promise<T>{
   const token = getToken();
   if (!token) throw new Error('Not authenticated');
   const headers = {'Content-Type':'application/json', ...(init.headers || {}), Authorization: `Bearer ${token}`};
-  const response = await fetch(base + path, {...init, headers});
+  const response = await fetch(API_BASE + path, {...init, headers});
   return responseData<T>(response, 'Request failed');
 }
 
@@ -36,6 +36,6 @@ export async function uploadDocument<T>(file: File): Promise<T> {
   const token = getToken();
   if (!token) throw new Error('Not authenticated');
   const form = new FormData(); form.append('file', file);
-  const response = await fetch(base + '/documents', {method:'POST', headers:{Authorization:`Bearer ${token}`}, body:form});
+  const response = await fetch(API_BASE + '/documents', {method:'POST', headers:{Authorization:`Bearer ${token}`}, body:form});
   return responseData<T>(response, 'Upload failed');
 }

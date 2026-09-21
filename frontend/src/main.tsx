@@ -18,7 +18,7 @@ import ContentCopyIcon from '@mui/icons-material/ContentCopy';
 import CheckIcon from '@mui/icons-material/Check';
 import SendIcon from '@mui/icons-material/Send';
 import UploadFileIcon from '@mui/icons-material/UploadFile';
-import { api, uploadDocument } from './api';
+import { API_BASE, api, uploadDocument } from './api';
 import './styles.css';
 
 type Msg = { id: string; role: 'user' | 'assistant'; content: string };
@@ -28,7 +28,7 @@ type Conv = { id: string; title: string; mode?: ChatMode; updated_at: string };
 type Me = { email: string; profile: { full_name: string; role: string } | null; github?: { github_login: string } };
 type UploadedDocument = { id: string; filename: string; chunk_count?: number; created_at?: string };
 type TeamMember = { id: string; email: string; full_name: string; role: string };
-type TeamInvite = { id: string; email: string; role: string; status: string; invite_url: string; created_at?: string };
+type TeamInvite = { id: string; email: string; role: string; status: string; invite_url: string; created_at?: string; expires_at?: string };
 
 function Auth() {
   const inviteToken = new URLSearchParams(window.location.search).get('invite_token') || '';
@@ -45,8 +45,8 @@ function Auth() {
     setError('');
     try {
       const resp = signup
-        ? await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, name, invite_token: inviteToken || undefined }) })
-        : await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
+        ? await fetch(API_BASE + '/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, name, invite_token: inviteToken || undefined }) })
+        : await fetch(API_BASE + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
       const raw = await resp.text();
       let payload: { success?: boolean; data?: { access_token?: string }; error?: { code?: string; message?: string; request_id?: string }; detail?: string; message?: string } = {};
       try {
@@ -459,6 +459,8 @@ function Admin({ me, github }: { me: Me | null; github: () => void }) {
   const [inviteError, setInviteError] = useState('');
   const [inviting, setInviting] = useState(false);
   const [linkCopied, setLinkCopied] = useState(false);
+  const [copiedInviteId, setCopiedInviteId] = useState<string | null>(null);
+  const [workingId, setWorkingId] = useState<string | null>(null);
 
   const loadTeam = async () => {
     if (!isAdmin) return;
@@ -514,6 +516,43 @@ function Admin({ me, github }: { me: Me | null; github: () => void }) {
     }
   };
 
+  const copyExistingInvite = async (invite: TeamInvite) => {
+    try {
+      await navigator.clipboard.writeText(invite.invite_url);
+      setCopiedInviteId(invite.id);
+      window.setTimeout(() => setCopiedInviteId((id) => id === invite.id ? null : id), 1800);
+    } catch {
+      setInviteError('Could not copy the invitation link.');
+    }
+  };
+
+  const updateMemberRole = async (member: TeamMember, role: 'member' | 'admin') => {
+    setWorkingId(member.id);
+    setInviteError('');
+    try {
+      const updated = await api<TeamMember>(`/team/members/${member.id}`, { method: 'PATCH', body: JSON.stringify({ role }) });
+      setMembers((items) => items.map((item) => item.id === updated.id ? updated : item));
+    } catch (error) {
+      setInviteError(error instanceof Error ? error.message : 'Could not update the member role.');
+    } finally {
+      setWorkingId(null);
+    }
+  };
+
+  const cancelInvite = async (invite: TeamInvite) => {
+    if (!window.confirm(`Cancel the invitation for ${invite.email}?`)) return;
+    setWorkingId(invite.id);
+    setInviteError('');
+    try {
+      await api(`/team/invites/${invite.id}`, { method: 'DELETE' });
+      setInvites((items) => items.filter((item) => item.id !== invite.id));
+    } catch (error) {
+      setInviteError(error instanceof Error ? error.message : 'Could not cancel the invitation.');
+    } finally {
+      setWorkingId(null);
+    }
+  };
+
   if (!isAdmin) {
     return <section className="admin"><div className="admin-title"><div><small>WORKSPACE</small><h2>Member access</h2><p>Only workspace admins can manage invitations.</p></div></div></section>;
   }
@@ -527,7 +566,7 @@ function Admin({ me, github }: { me: Me | null; github: () => void }) {
       <div className="stats">
         <Card label="TEAM MEMBERS" value={String(members.length)} sub={invites.length ? `${invites.length} invitation${invites.length === 1 ? '' : 's'} pending` : 'No pending invitations'} />
         <Card label="CONNECTED REPOS" value={me?.github ? 'Connected' : '0'} sub={me?.github ? `@${me.github.github_login}` : 'GitHub integration'} />
-        <Card label="YOUR ROLE" value={me?.profile?.role === 'admin' ? 'Admin' : 'Member'} sub="Workspace access" />
+        <Card label="YOUR ROLE" value={me?.profile?.role || 'Member'} sub="Workspace access" />
       </div>
       <div className="admin-cards">
         <article>
@@ -535,10 +574,23 @@ function Admin({ me, github }: { me: Me | null; github: () => void }) {
           <p>{me?.github ? `GitHub account @${me.github.github_login} is connected. Orbit can use repository metadata as chat context.` : 'Connect GitHub to let Orbit ground its answers in your repositories.'}</p>
           <button onClick={github}>{me?.github ? 'Reconnect GitHub' : 'Connect GitHub'}</button>
         </article>
-        <article>
-          <h3>Workspace members</h3>
-          <div className="owner"><b>{initials(me?.profile?.full_name || me?.email)}</b><span><strong>{me?.profile?.full_name || 'Workspace user'}</strong><small>{me?.email}</small></span><em>{me?.profile?.role || 'member'}</em></div>
-          {members.slice(1, 4).map((member) => <div className="owner team-member" key={member.id}><b>{initials(member.full_name)}</b><span><strong>{member.full_name}</strong><small>{member.email}</small></span><em>{member.role}</em></div>)}
+      </div>
+      {inviteError && <p className="admin-error">{inviteError}</p>}
+      <div className="admin-panels">
+        <article className="team-panel">
+          <div className="panel-title"><div><h3>Workspace members</h3><p>{members.length} active member{members.length === 1 ? '' : 's'}</p></div></div>
+          <div className="member-table">
+            {members.map((member) => <div className="member-row" key={member.id}>
+              <b>{initials(member.full_name)}</b><span><strong>{member.full_name}</strong><small>{member.email}</small></span>
+              {me?.profile?.role === 'owner' && member.role !== 'owner' ? <select aria-label={`Role for ${member.email}`} disabled={workingId === member.id} value={member.role} onChange={(event) => void updateMemberRole(member, event.target.value as 'member' | 'admin')}><option value="member">Member</option><option value="admin">Admin</option></select> : <em>{member.role}</em>}
+            </div>)}
+          </div>
+        </article>
+        <article className="team-panel">
+          <div className="panel-title"><div><h3>Pending invitations</h3><p>{invites.length ? 'Share or cancel an outstanding invitation.' : 'No invitations are awaiting acceptance.'}</p></div></div>
+          <div className="invite-table">
+            {invites.map((invite) => <div className="invite-row" key={invite.id}><span><strong>{invite.email}</strong><small>{invite.role} · expires {invite.expires_at ? new Date(invite.expires_at).toLocaleDateString() : 'soon'}</small></span><div><button type="button" onClick={() => void copyExistingInvite(invite)}>{copiedInviteId === invite.id ? <CheckIcon fontSize="small" /> : <ContentCopyIcon fontSize="small" />}{copiedInviteId === invite.id ? 'Copied' : 'Copy link'}</button><button className="danger" type="button" disabled={workingId === invite.id} onClick={() => void cancelInvite(invite)}><DeleteOutlineIcon fontSize="small" />Cancel</button></div></div>)}
+          </div>
         </article>
       </div>
       {inviteOpen && <div className="modal-backdrop" role="presentation" onMouseDown={() => setInviteOpen(false)}>
@@ -547,7 +599,7 @@ function Admin({ me, github }: { me: Me | null; github: () => void }) {
           <small>TEAM INVITATION</small><h3 id="invite-title">Invite a workspace member</h3>
           {!inviteResult ? <form onSubmit={createInvite}>
             <label>Work email<input required type="email" value={inviteEmail} onChange={(event) => setInviteEmail(event.target.value)} placeholder="teammate@company.com" /></label>
-            <label>Workspace role<select value={inviteRole} onChange={(event) => setInviteRole(event.target.value as 'member' | 'admin')}><option value="member">Member</option><option value="admin">Admin</option></select></label>
+            <label>Workspace role<select value={inviteRole} onChange={(event) => setInviteRole(event.target.value as 'member' | 'admin')}><option value="member">Member</option><option value="admin" disabled={me?.profile?.role !== 'owner'}>Admin {me?.profile?.role !== 'owner' ? '(owner only)' : ''}</option></select></label>
             {inviteError && <p className="invite-error">{inviteError}</p>}
             <button className="primary" disabled={inviting}>{inviting ? 'Creating invitation...' : 'Create invitation'}</button>
           </form> : <div className="invite-success">

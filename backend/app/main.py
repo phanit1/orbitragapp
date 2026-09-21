@@ -188,6 +188,20 @@ class TeamInviteResponse(BaseModel):
     invite_url: str
 
 
+class TeamMemberRoleUpdate(BaseModel):
+    role: Literal['member', 'admin']
+
+
+def require_workspace_admin(user: dict) -> None:
+    if user.get('role') not in {'admin', 'owner'}:
+        raise HTTPException(403, 'Only workspace admins can perform this action.')
+
+
+def require_workspace_owner(user: dict) -> None:
+    if user.get('role') != 'owner':
+        raise HTTPException(403, 'Only the workspace owner can perform this action.')
+
+
 def create_invite_token(*, email: str, role: str, invited_by: str, expires_minutes: int = 60 * 24 * 7) -> str:
     payload = {
         'email': email,
@@ -336,9 +350,8 @@ def me(user=Depends(user_from_token)):
 
 @app.get('/api/team/members')
 def team_members(user=Depends(user_from_token)):
-    if user.get('role') not in {'admin', 'owner'}:
-        raise HTTPException(403, 'Only admins can view workspace members.')
-    members = db.select('users', columns='id,email,full_name,role', filters={'role': {'$in': ['admin', 'member']}}, jwt=user['_jwt'])
+    require_workspace_admin(user)
+    members = db.select('users', columns='id,email,full_name,role', jwt=user['_jwt'])
     profiles = db.select('profiles', columns='id,full_name,role', jwt=user['_jwt'])
     profile_map = {item['id']: item for item in profiles}
     formatted = []
@@ -355,16 +368,24 @@ def team_members(user=Depends(user_from_token)):
 
 @app.get('/api/team/invites')
 def team_invites(user=Depends(user_from_token)):
-    if user.get('role') not in {'admin', 'owner'}:
-        raise HTTPException(403, 'Only admins can view invitations.')
+    require_workspace_admin(user)
     invites = db.select('team_invites', filters={'status':eq('pending')}, order='created_at.desc', jwt=user['_jwt'])
-    return invites
+    return [
+        {
+            'id': invite['id'], 'email': invite['email'], 'role': invite['role'],
+            'status': invite['status'], 'created_at': invite.get('created_at'),
+            'expires_at': invite.get('expires_at'),
+            'invite_url': f"{settings.frontend_url}/?invite_token={invite['invite_token']}",
+        }
+        for invite in invites
+    ]
 
 
 @app.post('/api/team/invite')
 def invite_team_member(body: TeamInviteCreate, user=Depends(user_from_token)):
-    if user.get('role') not in {'admin', 'owner'}:
-        raise HTTPException(403, 'Only admins can invite members.')
+    require_workspace_admin(user)
+    if body.role == 'admin':
+        require_workspace_owner(user)
     email = body.email.strip().lower()
     if db.one('users', filters={'email': eq(email)}, jwt=user['_jwt']):
         raise HTTPException(400, 'That email is already a workspace member.')
@@ -382,6 +403,28 @@ def invite_team_member(body: TeamInviteCreate, user=Depends(user_from_token)):
     }, jwt=user['_jwt'])
     invite_url = f"{settings.frontend_url}/?invite_token={token}"
     return {**invite, 'invite_url': invite_url, 'invite_token': token}
+
+
+@app.patch('/api/team/members/{member_id}')
+def change_team_member_role(member_id: str, body: TeamMemberRoleUpdate, user=Depends(user_from_token)):
+    require_workspace_owner(user)
+    member = db.one('users', filters={'id': eq(member_id)}, jwt=user['_jwt'])
+    if not member:
+        raise HTTPException(404, 'Workspace member not found.')
+    if member['id'] == user['id'] or member.get('role') == 'owner':
+        raise HTTPException(400, 'The workspace owner role cannot be changed here.')
+    updated = db.update('users', {'role': body.role}, filters={'id': eq(member_id)}, jwt=user['_jwt'])
+    return {'id': updated['id'], 'email': updated['email'], 'full_name': updated.get('full_name') or updated['email'], 'role': updated['role']}
+
+
+@app.delete('/api/team/invites/{invite_id}')
+def cancel_team_invite(invite_id: str, user=Depends(user_from_token)):
+    require_workspace_admin(user)
+    invite = db.one('team_invites', filters={'id': eq(invite_id), 'status': eq('pending')}, jwt=user['_jwt'])
+    if not invite:
+        raise HTTPException(404, 'Pending invitation not found.')
+    db.update('team_invites', {'status': 'cancelled', 'cancelled_at': datetime.utcnow().isoformat()}, filters={'id': eq(invite_id)}, jwt=user['_jwt'])
+    return {'id': invite_id, 'cancelled': True}
 
 
 @app.get('/api/conversations')
