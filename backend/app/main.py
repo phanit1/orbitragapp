@@ -13,6 +13,7 @@ from passlib.context import CryptContext
 from datetime import datetime, timedelta
 from pydantic import BaseModel, Field
 import logging
+import random
 import time
 import uuid
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -25,7 +26,12 @@ class Settings(BaseSettings):
     mongodb_db: str
     # JWT secret for issuing and verifying tokens
     jwt_secret: str
-    gemini_api_key: str; gemini_model: str = 'gemini-3.6-flash'
+    gemini_api_key: str
+    # Use stable model IDs in production.  Keep the fallback in a separate
+    # model family so a temporary capacity issue has another route to try.
+    gemini_model: str = 'gemini-3.6-flash'
+    gemini_fallback_model: str = 'gemini-2.5-flash'
+    gemini_retry_attempts: int = 3
     github_client_id: str; github_client_secret: str; github_callback_url: str
     frontend_url: str = 'http://localhost:5173'; state_secret: str
 
@@ -123,12 +129,10 @@ async def unhandled_exception_handler(request: Request, exc: Exception):
 
 @app.on_event("startup")
 def _startup_check():
-    # Log which Gemini model is configured and auto-rewrite deprecated model names
-    model = settings.gemini_model
-    if isinstance(model, str) and model.startswith('gemini-2.5'):
-        logger.warning('Configured Gemini model "%s" is deprecated; switching to gemini-3.6-flash at startup.', model)
-        settings.gemini_model = 'gemini-3.6-flash'
-    logger.info('Using Gemini model: %s', settings.gemini_model)
+    logger.info(
+        'Using Gemini primary model=%s fallback model=%s retry_attempts=%s',
+        settings.gemini_model, settings.gemini_fallback_model, settings.gemini_retry_attempts,
+    )
     # Log registered routes for debugging
     try:
         routes = [r.path for r in app.routes]
@@ -157,31 +161,96 @@ def user_from_token(authorization: str = Header(...)):
 class ConversationCreate(BaseModel):
     title: str = Field('New conversation', max_length=100)
     mode: Literal['normal', 'document', 'github'] = 'normal'
+class ConversationRename(BaseModel):
+    title: str = Field(min_length=1, max_length=100)
 class ChatRequest(BaseModel): conversation_id: str; message: str = Field(min_length=1, max_length=12000)
 MAX_DOCUMENT_BYTES = 10 * 1024 * 1024
 
 
 class AuthRegister(BaseModel):
-    email: str; password: str; name: str | None = None
+    email: str; password: str; name: str | None = None; invite_token: str | None = None
 
 
 class AuthLogin(BaseModel):
     email: str; password: str
 
 
+class TeamInviteCreate(BaseModel):
+    email: str = Field(..., min_length=3, max_length=255)
+    role: Literal['member', 'admin'] = 'member'
+
+
+class TeamInviteResponse(BaseModel):
+    email: str
+    role: str
+    status: str
+    invite_token: str
+    invite_url: str
+
+
+def create_invite_token(*, email: str, role: str, invited_by: str, expires_minutes: int = 60 * 24 * 7) -> str:
+    payload = {
+        'email': email,
+        'role': role,
+        'invited_by': invited_by,
+        'exp': datetime.utcnow() + timedelta(minutes=expires_minutes),
+    }
+    return jwt.encode(payload, settings.jwt_secret, algorithm=JWT_ALGORITHM)
+
+
+def validate_invite_token(token: str) -> dict:
+    try:
+        payload = jwt.decode(token, settings.jwt_secret, algorithms=[JWT_ALGORITHM])
+    except jwt.ExpiredSignatureError as exc:
+        raise HTTPException(401, 'Invitation expired. Please request a new invite.') from exc
+    except Exception as exc:
+        raise HTTPException(401, 'Invalid invitation token.') from exc
+    email = payload.get('email')
+    if not email:
+        raise HTTPException(401, 'Invitation payload is missing the email.')
+    return payload
+
+
 @app.post('/api/auth/register')
 def register(body: AuthRegister):
-    existing = db.one('users', filters={'email': eq(body.email)})
+    email = body.email.strip().lower()
+    existing = db.one('users', filters={'email': eq(email)})
     if existing:
         raise HTTPException(400, 'User already exists')
-    user = db.insert('users', {'email': body.email, 'password_hash': get_password_hash(body.password), 'full_name': body.name or '', 'role': 'member'})
+
+    role = 'member'
+    invite_payload = None
+    if body.invite_token:
+        invite_payload = validate_invite_token(body.invite_token)
+        if invite_payload.get('email') != email:
+            raise HTTPException(403, 'This invitation is for a different email address.')
+        invite = db.one('team_invites', filters={'invite_token': eq(body.invite_token), 'status': eq('pending')})
+        if not invite:
+            raise HTTPException(401, 'This invitation has already been used or was revoked.')
+        role = invite_payload.get('role', 'member')
+        if role not in {'member', 'admin'}:
+            role = 'member'
+
+    member_count = db.select('users', limit='1000', jwt=None)
+    if not member_count:
+        role = 'admin'
+
+    user = db.insert('users', {'email': email, 'password_hash': get_password_hash(body.password), 'full_name': body.name or '', 'role': role})
+    db.upsert('profiles', {'id': user['id'], 'full_name': body.name or email, 'role': role}, conflict='id')
+
+    if invite_payload:
+        db.update('team_invites', {
+            'status': 'accepted',
+            'accepted_at': datetime.utcnow().isoformat(),
+        }, filters={'invite_token': eq(body.invite_token), 'status': eq('pending')})
+
     token = create_access_token({'user_id': user['id']})
-    return {'access_token': token, 'token_type': 'bearer', 'user': user}
+    return {'access_token': token, 'token_type': 'bearer', 'user': user, 'profile': {'id': user['id'], 'full_name': body.name or body.email, 'role': role}}
 
 
 @app.post('/api/auth/login')
 def login(body: AuthLogin):
-    user = db.one('users', filters={'email': eq(body.email)})
+    user = db.one('users', filters={'email': eq(body.email.lower())})
     if not user or not verify_password(body.password, user.get('password_hash', '')):
         raise HTTPException(401, 'Invalid credentials')
     token = create_access_token({'user_id': user['id']})
@@ -257,13 +326,78 @@ def debug_storage():
 @app.get('/api/me')
 def me(user=Depends(user_from_token)):
     profile = db.one('profiles', filters={'id':eq(user['id'])}, jwt=user['_jwt'])
-    if not profile: profile = {'id': user['id'], 'full_name': user.get('email', 'Workspace user'), 'role': 'member'}
+    if not profile:
+        profile = {'id': user['id'], 'full_name': user.get('full_name') or user.get('email', 'Workspace user'), 'role': user.get('role', 'member')}
+    if user.get('role') and profile.get('role') != user['role']:
+        profile['role'] = user['role']
     connection = db.one('github_connections', columns='github_login,connected_at', filters={'user_id':eq(user['id'])}, jwt=user['_jwt'])
     return {'id':user['id'], 'email':user['email'], 'profile':profile, 'github':connection}
+
+
+@app.get('/api/team/members')
+def team_members(user=Depends(user_from_token)):
+    if user.get('role') not in {'admin', 'owner'}:
+        raise HTTPException(403, 'Only admins can view workspace members.')
+    members = db.select('users', columns='id,email,full_name,role', filters={'role': {'$in': ['admin', 'member']}}, jwt=user['_jwt'])
+    profiles = db.select('profiles', columns='id,full_name,role', jwt=user['_jwt'])
+    profile_map = {item['id']: item for item in profiles}
+    formatted = []
+    for member in members:
+        profile = profile_map.get(member['id'], {})
+        formatted.append({
+            'id': member['id'],
+            'email': member['email'],
+            'full_name': profile.get('full_name') or member.get('full_name') or member['email'],
+            'role': member.get('role') or profile.get('role') or 'member',
+        })
+    return formatted
+
+
+@app.get('/api/team/invites')
+def team_invites(user=Depends(user_from_token)):
+    if user.get('role') not in {'admin', 'owner'}:
+        raise HTTPException(403, 'Only admins can view invitations.')
+    invites = db.select('team_invites', filters={'status':eq('pending')}, order='created_at.desc', jwt=user['_jwt'])
+    return invites
+
+
+@app.post('/api/team/invite')
+def invite_team_member(body: TeamInviteCreate, user=Depends(user_from_token)):
+    if user.get('role') not in {'admin', 'owner'}:
+        raise HTTPException(403, 'Only admins can invite members.')
+    email = body.email.strip().lower()
+    if db.one('users', filters={'email': eq(email)}, jwt=user['_jwt']):
+        raise HTTPException(400, 'That email is already a workspace member.')
+    existing_invite = db.one('team_invites', filters={'email': eq(email), 'status': eq('pending')}, jwt=user['_jwt'])
+    if existing_invite:
+        raise HTTPException(400, 'A pending invite already exists for that email.')
+    token = create_invite_token(email=email, role=body.role, invited_by=user['id'])
+    invite = db.insert('team_invites', {
+        'email': email,
+        'role': body.role,
+        'status': 'pending',
+        'invite_token': token,
+        'invited_by': user['id'],
+        'expires_at': (datetime.utcnow() + timedelta(days=7)).isoformat(),
+    }, jwt=user['_jwt'])
+    invite_url = f"{settings.frontend_url}/?invite_token={token}"
+    return {**invite, 'invite_url': invite_url, 'invite_token': token}
+
+
 @app.get('/api/conversations')
 def conversations(user=Depends(user_from_token)): return db.select('conversations', columns='id,title,mode,updated_at', filters={'user_id':eq(user['id'])}, order='updated_at.desc', jwt=user['_jwt'])
 @app.post('/api/conversations')
 def create_conversation(body: ConversationCreate, user=Depends(user_from_token)): return db.insert('conversations', {'user_id':user['id'],'title':body.title, 'mode':body.mode, 'messages': []}, jwt=user['_jwt'])
+@app.patch('/api/conversations/{conversation_id}')
+def rename_conversation(conversation_id: str, body: ConversationRename, user=Depends(user_from_token)):
+    conversation = db.update('conversations', {'title': body.title.strip()}, filters={'id':eq(conversation_id), 'user_id':eq(user['id'])}, jwt=user['_jwt'])
+    if not conversation: raise HTTPException(404, 'Conversation not found')
+    return conversation
+@app.delete('/api/conversations/{conversation_id}')
+def delete_conversation(conversation_id: str, user=Depends(user_from_token)):
+    if not db.delete('conversations', filters={'id':eq(conversation_id), 'user_id':eq(user['id'])}, jwt=user['_jwt']):
+        raise HTTPException(404, 'Conversation not found')
+    return {'id': conversation_id, 'deleted': True}
 @app.get('/api/documents')
 def documents(user=Depends(user_from_token)):
     return db.select('documents', filters={'user_id':eq(user['id'])}, order='created_at.desc', jwt=user['_jwt'])
@@ -305,13 +439,64 @@ def generate_conversation_title(history: list[dict], answer: str, fallback: str)
         f'Discussion:\n{context}\n\nLatest answer:\n{answer[:1600]}'
     )
     try:
-        title = gemini.models.generate_content(model=settings.gemini_model, contents=title_prompt).text or ''
+        # A title is optional; do not add retries or a fallback request here.
+        title = generate_gemini_content(title_prompt, attempts=1, allow_fallback=False) or ''
         title = re.sub(r'\s+', ' ', title).strip().strip('"\'` ').rstrip('.!?:;')
         if title:
             return title[:60]
     except Exception:
         logger.warning('Could not generate a conversation title; using fallback.', exc_info=True)
     return fallback[:60]
+
+
+def is_transient_gemini_error(error: Exception) -> bool:
+    """Whether a failed Gemini request is safe to retry."""
+    error_text = str(error).upper()
+    return any(marker in error_text for marker in (
+        '429', '500', '502', '503', '504', 'UNAVAILABLE',
+        'RESOURCE_EXHAUSTED', 'SERVICE_UNAVAILABLE', 'DEADLINE_EXCEEDED',
+    ))
+
+
+def generate_gemini_content(prompt: str, *, attempts: int | None = None, allow_fallback: bool = True) -> str:
+    """Generate a response while handling temporary Gemini capacity failures.
+
+    The Google API can return 503 when a shared model is under load. Retrying
+    the same request with capped exponential backoff is the recommended action.
+    """
+    attempt_count = max(1, attempts if attempts is not None else settings.gemini_retry_attempts)
+
+    def request_model(model: str) -> str:
+        last_error: Exception | None = None
+        for attempt in range(attempt_count):
+            try:
+                response = gemini.models.generate_content(model=model, contents=prompt)
+                return response.text or ''
+            except Exception as error:
+                last_error = error
+                if not is_transient_gemini_error(error) or attempt == attempt_count - 1:
+                    raise
+                # 0.75s, 1.5s, 3s (plus jitter), capped to keep API latency bounded.
+                delay = min(8.0, 0.75 * (2 ** attempt)) + random.uniform(0, 0.25)
+                logger.warning(
+                    'Gemini transient failure model=%s attempt=%s/%s; retrying in %.2fs',
+                    model, attempt + 1, attempt_count, delay,
+                )
+                time.sleep(delay)
+        raise last_error  # pragma: no cover - loop either returns or raises
+
+    try:
+        return request_model(settings.gemini_model)
+    except Exception as primary_error:
+        fallback_model = settings.gemini_fallback_model
+        if (
+            not allow_fallback
+            or fallback_model == settings.gemini_model
+            or not is_transient_gemini_error(primary_error)
+        ):
+            raise
+        logger.warning('Gemini primary model failed after retries; trying fallback model=%s', fallback_model)
+        return request_model(fallback_model)
 
 
 @app.post('/api/chat')
@@ -332,17 +517,12 @@ def chat(body: ChatRequest, user=Depends(user_from_token)):
         context = '\n\nGitHub context:\n' + github_context(user['id'], user['_jwt'])
     prompt = 'You are Orbit, a precise, friendly engineering workspace assistant. Answer with useful Markdown.' + context + '\n\nConversation:\n' + '\n'.join(f"{m['role']}: {m['content']}" for m in history)
     try:
-        answer = gemini.models.generate_content(model=settings.gemini_model, contents=prompt).text
+        answer = generate_gemini_content(prompt)
     except Exception as error:
-        err_text = str(error)
-        # If the configured model is no longer available, retry with a recommended fallback
-        if ('NOT_FOUND' in err_text or 'no longer available' in err_text or '404' in err_text) and settings.gemini_model != 'gemini-3.6-flash':
-            try:
-                answer = gemini.models.generate_content(model='gemini-3.6-flash', contents=prompt).text
-            except Exception as error2:
-                raise HTTPException(502, f'Gemini could not answer (fallback failed): {str(error2)}')
-        else:
-            raise HTTPException(502, f'Gemini could not answer: {err_text}')
+        if is_transient_gemini_error(error):
+            raise HTTPException(503, 'The AI service is temporarily busy. Please try again in a moment.') from error
+        logger.exception('Gemini request failed with a non-retryable error.')
+        raise HTTPException(502, 'The AI service could not process this request.') from error
     saved = {'id': uuid.uuid4().hex, 'role': 'assistant', 'content': answer, 'created_at': datetime.utcnow().isoformat()}
     messages.append(saved)
     title = generate_conversation_title(history, answer, body.message)

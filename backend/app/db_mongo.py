@@ -129,6 +129,14 @@ class MongoDB:
             logger.exception('MongoDB update failed for collection %s', table)
             raise HTTPException(502, 'Database write failed. Please try again.') from e
 
+    def delete(self, table: str, *, filters: Dict[str, str], jwt: Optional[str] = None) -> bool:
+        try:
+            result = self.db[table].delete_one(_parse_filters(filters))
+            return result.deleted_count == 1
+        except Exception as e:
+            logger.exception('MongoDB delete failed for collection %s', table)
+            raise HTTPException(502, 'Database delete failed. Please try again.') from e
+
     def upsert(self, table: str, data: Dict[str, Any], *, conflict: str, jwt: Optional[str] = None) -> Dict[str, Any]:
         try:
             coll = self.db[table]

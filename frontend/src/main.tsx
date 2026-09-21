@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 import ReactMarkdown from 'react-markdown';
 import remarkGfm from 'remark-gfm';
 import AdminPanelSettingsOutlinedIcon from '@mui/icons-material/AdminPanelSettingsOutlined';
+import AddIcon from '@mui/icons-material/Add';
 import ArrowForwardIcon from '@mui/icons-material/ArrowForward';
 import AutoAwesomeIcon from '@mui/icons-material/AutoAwesome';
 import ChatBubbleOutlineIcon from '@mui/icons-material/ChatBubbleOutline';
@@ -10,6 +11,11 @@ import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import ExpandMoreIcon from '@mui/icons-material/ExpandMore';
 import GitHubIcon from '@mui/icons-material/GitHub';
 import LogoutIcon from '@mui/icons-material/Logout';
+import MoreHorizIcon from '@mui/icons-material/MoreHoriz';
+import EditOutlinedIcon from '@mui/icons-material/EditOutlined';
+import DeleteOutlineIcon from '@mui/icons-material/DeleteOutline';
+import ContentCopyIcon from '@mui/icons-material/ContentCopy';
+import CheckIcon from '@mui/icons-material/Check';
 import SendIcon from '@mui/icons-material/Send';
 import UploadFileIcon from '@mui/icons-material/UploadFile';
 import { api, uploadDocument } from './api';
@@ -21,9 +27,12 @@ type ChatMode = 'normal' | 'document' | 'github';
 type Conv = { id: string; title: string; mode?: ChatMode; updated_at: string };
 type Me = { email: string; profile: { full_name: string; role: string } | null; github?: { github_login: string } };
 type UploadedDocument = { id: string; filename: string; chunk_count?: number; created_at?: string };
+type TeamMember = { id: string; email: string; full_name: string; role: string };
+type TeamInvite = { id: string; email: string; role: string; status: string; invite_url: string; created_at?: string };
 
 function Auth() {
-  const [signup, setSignup] = useState(false);
+  const inviteToken = new URLSearchParams(window.location.search).get('invite_token') || '';
+  const [signup, setSignup] = useState(Boolean(inviteToken));
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [name, setName] = useState('');
@@ -36,7 +45,7 @@ function Auth() {
     setError('');
     try {
       const resp = signup
-        ? await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, name }) })
+        ? await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/register', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password, name, invite_token: inviteToken || undefined }) })
         : await fetch((import.meta.env.VITE_API_URL || 'http://localhost:8000/api') + '/auth/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ email, password }) });
       const raw = await resp.text();
       let payload: { success?: boolean; data?: { access_token?: string }; error?: { code?: string; message?: string; request_id?: string }; detail?: string; message?: string } = {};
@@ -58,6 +67,7 @@ function Auth() {
         return;
       }
       localStorage.setItem('access_token', data.access_token);
+      if (inviteToken) window.history.replaceState({}, '', window.location.pathname);
       window.location.reload();
     } catch (err) {
       setBusy(false);
@@ -81,7 +91,7 @@ function Auth() {
           <button className={signup ? 'on' : ''} onClick={() => setSignup(true)}>Create account</button>
         </div>
         <h2>{signup ? 'Create your workspace' : 'Welcome back'}</h2>
-        <p>{signup ? 'Start collaborating with your team in minutes.' : 'Sign in to continue to your workspace.'}</p>
+        <p>{inviteToken ? 'Complete your account to join the workspace.' : signup ? 'Start collaborating with your team in minutes.' : 'Sign in to continue to your workspace.'}</p>
         <form onSubmit={submit}>
           {signup && (
             <label>
@@ -119,7 +129,11 @@ function Workspace() {
   const [text, setText] = useState('');
   const [admin, setAdmin] = useState(false);
   const [loading, setLoading] = useState(false);
+  const [openConversationMenu, setOpenConversationMenu] = useState<string | null>(null);
+  const [composerUploadStatus, setComposerUploadStatus] = useState('');
+  const [copiedMessageId, setCopiedMessageId] = useState<string | null>(null);
   const bottom = useRef<HTMLDivElement>(null);
+  const composerUploadInput = useRef<HTMLInputElement>(null);
 
   const load = async () => {
     try {
@@ -145,6 +159,16 @@ function Workspace() {
     setActive(conversation.id);
     setMessages([]);
     return conversation;
+  };
+
+  const startNewChat = async () => {
+    if (loading) return;
+    setAdmin(false);
+    try {
+      await makeConversation(activeMode);
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not create a new chat');
+    }
   };
 
   const send = async (event: FormEvent) => {
@@ -188,9 +212,68 @@ function Workspace() {
     }
   };
 
+  const handleComposerUpload = async (event: ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    if (!file) return;
+    try {
+      const document = await uploadDocument<UploadedDocument>(file);
+      setComposerUploadStatus(`${document.filename} uploaded and ready for questions.`);
+      if (composerUploadInput.current) composerUploadInput.current.value = '';
+    } catch (error) {
+      setComposerUploadStatus(error instanceof Error ? error.message : 'Upload failed');
+    }
+  };
+
+  const copyMessage = async (message: Msg) => {
+    try {
+      await navigator.clipboard.writeText(message.content);
+    } catch {
+      const field = document.createElement('textarea');
+      field.value = message.content;
+      field.style.position = 'fixed';
+      field.style.opacity = '0';
+      document.body.appendChild(field);
+      field.select();
+      document.execCommand('copy');
+      field.remove();
+    }
+    setCopiedMessageId(message.id);
+    window.setTimeout(() => setCopiedMessageId((id) => id === message.id ? null : id), 1800);
+  };
+
   const logout = () => {
     localStorage.removeItem('access_token');
     window.location.reload();
+  };
+
+  const renameConversation = async (conversation: Conv) => {
+    setOpenConversationMenu(null);
+    const title = window.prompt('Rename conversation', conversation.title)?.trim();
+    if (!title || title === conversation.title) return;
+    try {
+      const updated = await api<Conv>(`/conversations/${conversation.id}`, { method: 'PATCH', body: JSON.stringify({ title }) });
+      setConvs((items) => items.map((item) => item.id === updated.id ? updated : item));
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not rename the conversation');
+    }
+  };
+
+  const deleteConversation = async (conversation: Conv) => {
+    setOpenConversationMenu(null);
+    if (!window.confirm(`Delete “${conversation.title}”? This cannot be undone.`)) return;
+    try {
+      await api(`/conversations/${conversation.id}`, { method: 'DELETE' });
+      setConvs((items) => {
+        const remaining = items.filter((item) => item.id !== conversation.id);
+        if (active === conversation.id) {
+          setActive(remaining[0]?.id || '');
+          setMessages([]);
+        }
+        return remaining;
+      });
+    } catch (error) {
+      alert(error instanceof Error ? error.message : 'Could not delete the conversation');
+    }
   };
 
   const activeMode: ChatMode = convs.find((conversation) => conversation.id === active)?.mode || 'normal';
@@ -200,14 +283,27 @@ function Workspace() {
     <div className="layout">
       <aside>
         <div className="brand"><AutoAwesomeIcon className="brand-mark" />orbit</div>
+        <button className="new" type="button" onClick={() => void startNewChat()}>
+          <AddIcon fontSize="small" /> <span>New chat</span>
+        </button>
+        <div className="section-label">CONVERSATIONS</div>
         <div className="session-list">
         {chatModes.map((mode) => (
           <div className="conversation-group" key={mode}>
             <nav>
               {convs.filter((conversation) => (conversation.mode || 'normal') === mode).map((conversation) => (
-                <button key={conversation.id} className={active === conversation.id && !admin ? 'selected' : ''} onClick={() => { setAdmin(false); setActive(conversation.id); }}>
-                  <ModeIcon mode={mode} /><span>{conversation.title}</span>
-                </button>
+                <div className={`conversation-row${active === conversation.id && !admin ? ' selected' : ''}`} key={conversation.id}>
+                  <button className="conversation-select" onClick={() => { setAdmin(false); setActive(conversation.id); }}>
+                    <ModeIcon mode={mode} /><span>{conversation.title}</span>
+                  </button>
+                  <button className="conversation-more" type="button" aria-label={`Actions for ${conversation.title}`} onClick={() => setOpenConversationMenu((current) => current === conversation.id ? null : conversation.id)}>
+                    <MoreHorizIcon fontSize="small" />
+                  </button>
+                  {openConversationMenu === conversation.id && <div className="conversation-menu">
+                    <button type="button" onClick={() => void renameConversation(conversation)}><EditOutlinedIcon fontSize="small" /> Rename</button>
+                    <button type="button" className="delete" onClick={() => void deleteConversation(conversation)}><DeleteOutlineIcon fontSize="small" /> Delete</button>
+                  </div>}
+                </div>
               ))}
             </nav>
           </div>
@@ -249,28 +345,49 @@ function Workspace() {
               {messages.map((message) => (
                 <article key={message.id} className={message.role}>
                   <i>{message.role === 'user' ? initials(me?.profile?.full_name || me?.email) : <AutoAwesomeIcon fontSize="small" />}</i>
-                  {message.role === 'assistant' ? (
-                    <div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div>
-                  ) : <div>{message.content}</div>}
+                  <div className="message-content">
+                    {message.role === 'assistant' ? (
+                      <div className="markdown"><ReactMarkdown remarkPlugins={[remarkGfm]}>{message.content}</ReactMarkdown></div>
+                    ) : <div>{message.content}</div>}
+                    <button className="copy-message" type="button" onClick={() => void copyMessage(message)} aria-label={`Copy ${message.role === 'user' ? 'question' : 'answer'}`} title={`Copy ${message.role === 'user' ? 'question' : 'answer'}`}>
+                      {copiedMessageId === message.id ? <CheckIcon fontSize="inherit" /> : <ContentCopyIcon fontSize="inherit" />}
+                      <span>{copiedMessageId === message.id ? 'Copied' : 'Copy'}</span>
+                    </button>
+                  </div>
                 </article>
               ))}
               {loading && <article className="assistant"><i><AutoAwesomeIcon fontSize="small" /></i><div className="typing">Orbit is thinking<span>...</span></div></article>}
               <div ref={bottom} />
             </div>
             <form className="composer" onSubmit={send}>
-              <textarea
-                value={text}
-                onChange={(event) => setText(event.target.value)}
-                onKeyDown={(event) => {
-                  if (event.key === 'Enter' && !event.shiftKey) {
-                    event.preventDefault();
-                    (event.currentTarget.form as HTMLFormElement).requestSubmit();
-                  }
-                }}
-                placeholder="Message Orbit..."
-                rows={1}
-              />
-              <button disabled={loading} title="Send message" aria-label="Send message"><SendIcon fontSize="small" /></button>
+              <div className="composer-row">
+                <input
+                  ref={composerUploadInput}
+                  type="file"
+                  hidden
+                  onChange={handleComposerUpload}
+                  accept=".pdf,.docx,.txt,.md,.csv,.json,.py,.js,.ts,.html,.css"
+                />
+                <textarea
+                  value={text}
+                  onChange={(event) => setText(event.target.value)}
+                  onKeyDown={(event) => {
+                    if (event.key === 'Enter' && !event.shiftKey) {
+                      event.preventDefault();
+                      (event.currentTarget.form as HTMLFormElement).requestSubmit();
+                    }
+                  }}
+                  placeholder="Message Orbit..."
+                  rows={1}
+                />
+                <div className="composer-actions">
+                  <button type="button" className="composer-upload" disabled={loading} title="Upload document" aria-label="Upload document" onClick={() => composerUploadInput.current?.click()}>
+                    <UploadFileIcon fontSize="small" />
+                  </button>
+                  <button disabled={loading} title="Send message" aria-label="Send message"><SendIcon fontSize="small" /></button>
+                </div>
+              </div>
+              {composerUploadStatus && <small className="upload-status">{composerUploadStatus}</small>}
             </form>
             <p className="disclaimer">Orbit may make mistakes. Check important information.</p>
           </section>
@@ -332,14 +449,83 @@ function ModeIcon({ mode }: { mode: ChatMode }) {
 }
 
 function Admin({ me, github }: { me: Me | null; github: () => void }) {
+  const isAdmin = me?.profile?.role === 'admin' || me?.profile?.role === 'owner';
+  const [members, setMembers] = useState<TeamMember[]>([]);
+  const [invites, setInvites] = useState<TeamInvite[]>([]);
+  const [inviteOpen, setInviteOpen] = useState(false);
+  const [inviteEmail, setInviteEmail] = useState('');
+  const [inviteRole, setInviteRole] = useState<'member' | 'admin'>('member');
+  const [inviteResult, setInviteResult] = useState<TeamInvite | null>(null);
+  const [inviteError, setInviteError] = useState('');
+  const [inviting, setInviting] = useState(false);
+  const [linkCopied, setLinkCopied] = useState(false);
+
+  const loadTeam = async () => {
+    if (!isAdmin) return;
+    try {
+      const [memberItems, inviteItems] = await Promise.all([
+        api<TeamMember[]>('/team/members'),
+        api<TeamInvite[]>('/team/invites'),
+      ]);
+      setMembers(memberItems);
+      setInvites(inviteItems);
+    } catch (error) {
+      setInviteError(error instanceof Error ? error.message : 'Could not load workspace members.');
+    }
+  };
+
+  useEffect(() => { void loadTeam(); }, [isAdmin]);
+
+  const openInvite = () => {
+    setInviteOpen(true);
+    setInviteEmail('');
+    setInviteRole('member');
+    setInviteResult(null);
+    setInviteError('');
+    setLinkCopied(false);
+  };
+
+  const createInvite = async (event: FormEvent) => {
+    event.preventDefault();
+    setInviting(true);
+    setInviteError('');
+    try {
+      const created = await api<TeamInvite>('/team/invite', {
+        method: 'POST',
+        body: JSON.stringify({ email: inviteEmail.trim(), role: inviteRole }),
+      });
+      setInviteResult(created);
+      setInvites((items) => [created, ...items]);
+    } catch (error) {
+      setInviteError(error instanceof Error ? error.message : 'Could not create invitation.');
+    } finally {
+      setInviting(false);
+    }
+  };
+
+  const copyInviteLink = async () => {
+    if (!inviteResult?.invite_url) return;
+    try {
+      await navigator.clipboard.writeText(inviteResult.invite_url);
+      setLinkCopied(true);
+      window.setTimeout(() => setLinkCopied(false), 1800);
+    } catch {
+      setInviteError('Could not copy the link. Select and copy it manually.');
+    }
+  };
+
+  if (!isAdmin) {
+    return <section className="admin"><div className="admin-title"><div><small>WORKSPACE</small><h2>Member access</h2><p>Only workspace admins can manage invitations.</p></div></div></section>;
+  }
+
   return (
     <section className="admin">
       <div className="admin-title">
         <div><small>ADMIN CONSOLE</small><h2>Workspace overview</h2><p>Manage your team, repository access, and activity.</p></div>
-        <button className="primary" onClick={() => alert('Invite flow is ready to connect to your email provider.')}>Invite member <ArrowForwardIcon fontSize="small" /></button>
+        <button className="primary" onClick={openInvite}>Invite member <ArrowForwardIcon fontSize="small" /></button>
       </div>
       <div className="stats">
-        <Card label="TEAM MEMBERS" value="1" sub="Start inviting your team" />
+        <Card label="TEAM MEMBERS" value={String(members.length)} sub={invites.length ? `${invites.length} invitation${invites.length === 1 ? '' : 's'} pending` : 'No pending invitations'} />
         <Card label="CONNECTED REPOS" value={me?.github ? 'Connected' : '0'} sub={me?.github ? `@${me.github.github_login}` : 'GitHub integration'} />
         <Card label="YOUR ROLE" value={me?.profile?.role === 'admin' ? 'Admin' : 'Member'} sub="Workspace access" />
       </div>
@@ -350,10 +536,28 @@ function Admin({ me, github }: { me: Me | null; github: () => void }) {
           <button onClick={github}>{me?.github ? 'Reconnect GitHub' : 'Connect GitHub'}</button>
         </article>
         <article>
-          <h3>Workspace owner</h3>
+          <h3>Workspace members</h3>
           <div className="owner"><b>{initials(me?.profile?.full_name || me?.email)}</b><span><strong>{me?.profile?.full_name || 'Workspace user'}</strong><small>{me?.email}</small></span><em>{me?.profile?.role || 'member'}</em></div>
+          {members.slice(1, 4).map((member) => <div className="owner team-member" key={member.id}><b>{initials(member.full_name)}</b><span><strong>{member.full_name}</strong><small>{member.email}</small></span><em>{member.role}</em></div>)}
         </article>
       </div>
+      {inviteOpen && <div className="modal-backdrop" role="presentation" onMouseDown={() => setInviteOpen(false)}>
+        <section className="invite-dialog" role="dialog" aria-modal="true" aria-labelledby="invite-title" onMouseDown={(event) => event.stopPropagation()}>
+          <button className="modal-close" type="button" aria-label="Close invitation dialog" onClick={() => setInviteOpen(false)}>×</button>
+          <small>TEAM INVITATION</small><h3 id="invite-title">Invite a workspace member</h3>
+          {!inviteResult ? <form onSubmit={createInvite}>
+            <label>Work email<input required type="email" value={inviteEmail} onChange={(event) => setInviteEmail(event.target.value)} placeholder="teammate@company.com" /></label>
+            <label>Workspace role<select value={inviteRole} onChange={(event) => setInviteRole(event.target.value as 'member' | 'admin')}><option value="member">Member</option><option value="admin">Admin</option></select></label>
+            {inviteError && <p className="invite-error">{inviteError}</p>}
+            <button className="primary" disabled={inviting}>{inviting ? 'Creating invitation...' : 'Create invitation'}</button>
+          </form> : <div className="invite-success">
+            <p>An invitation for <strong>{inviteResult.email}</strong> is ready. Share this private link with them; it expires in 7 days.</p>
+            <input readOnly value={inviteResult.invite_url} aria-label="Invitation link" onFocus={(event) => event.currentTarget.select()} />
+            <button className="primary" type="button" onClick={() => void copyInviteLink()}>{linkCopied ? <><CheckIcon fontSize="small" /> Copied</> : <><ContentCopyIcon fontSize="small" /> Copy invitation link</>}</button>
+            {inviteError && <p className="invite-error">{inviteError}</p>}
+          </div>}
+        </section>
+      </div>}
     </section>
   );
 }
