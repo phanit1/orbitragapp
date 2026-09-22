@@ -5,7 +5,7 @@ import httpx
 from fastapi import Depends, FastAPI, File, Header, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import JSONResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse
 from google import genai
 from itsdangerous import URLSafeTimedSerializer, BadSignature, SignatureExpired
 import jwt
@@ -305,14 +305,40 @@ def document_context(user_id: str, question: str, jwt: str) -> str:
     return '\n\n'.join(f"[Document: {names.get(item['document_id'], 'upload')}]\n{item['content']}" for item in relevant)
 @app.get('/')
 def service_description():
-    """Describe the backend service for browsers, load balancers, and API clients."""
-    return {
-        'service': 'Orbit API',
-        'description': 'Backend service for Orbit AI Workspace. It provides authentication, MongoDB Atlas-backed conversations and documents, GitHub integration, and Gemini-powered chat.',
-        'storage': 'MongoDB Atlas',
-        'health': '/api/health',
-        'documentation': '/docs',
-    }
+        """Show a small landing page when the backend domain is opened directly."""
+        return HTMLResponse(
+                content='''<!doctype html>
+<html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>Orbit API</title>
+        <style>
+            :root { color-scheme: dark; font-family: system-ui, sans-serif; }
+            body { margin: 0; min-height: 100vh; display: grid; place-items: center; background: #101820; color: #f4f7f8; }
+            main { width: min(680px, calc(100% - 40px)); padding: 42px; border: 1px solid #30424b; border-radius: 16px; background: #18242c; box-sizing: border-box; }
+            h1 { margin: 0 0 12px; font-size: clamp(2rem, 6vw, 3.5rem); letter-spacing: .02em; }
+            p { color: #b8c8ce; line-height: 1.6; }
+            nav { display: flex; flex-wrap: wrap; gap: 12px; margin-top: 28px; }
+            a { padding: 11px 16px; border-radius: 9px; background: #77d4c5; color: #10201f; font-weight: 700; text-decoration: none; }
+            a.secondary { background: #2a3c45; color: #f4f7f8; }
+            .status { color: #77d4c5; font-size: .9rem; font-weight: 700; letter-spacing: .08em; text-transform: uppercase; }
+        </style>
+    </head>
+    <body>
+        <main>
+            <div class="status">Service online</div>
+            <h1>Orbit API</h1>
+            <p>Backend services for the Orbit AI Workspace, including authentication, conversations, document ingestion, GitHub integration, and Gemini-powered chat.</p>
+            <nav>
+                <a href="/api/health">Health check</a>
+                <a class="secondary" href="/docs">API documentation</a>
+            </nav>
+        </main>
+    </body>
+</html>''',
+                status_code=200,
+        )
 
 
 @app.get('/api/health')

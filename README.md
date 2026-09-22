@@ -89,7 +89,7 @@ Open the frontend URL shown by Vite (usually `http://localhost:5173`) and the ba
 
 Deploy the frontend and backend as two separate Vercel projects:
 
-1. Create the backend project with the repository Root Directory set to `backend`. Vercel detects `backend/api/index.py` and uses `backend/requirements.txt`.
+1. Create the backend project with the repository Root Directory set to `backend`. Vercel detects `backend/index.py` and uses `backend/requirements.txt`.
 2. Add all variables from [backend/.env.example](backend/.env.example) in the backend project's Vercel project settings. Replace every placeholder with a real value. Do not commit `.env` files or secrets.
 3. Set the backend project's production URL as the GitHub OAuth callback URL, ending in `/api/github/callback`.
 4. Create the frontend project with Root Directory set to `frontend`. Vercel uses [frontend/vercel.json](frontend/vercel.json) to run the Vite build.
