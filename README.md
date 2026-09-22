@@ -85,19 +85,32 @@ npm run dev
 
 Open the frontend URL shown by Vite (usually `http://localhost:5173`) and the backend at `http://localhost:8000`.
 
+## Vercel Deployment
+
+Deploy the frontend and backend as two separate Vercel projects:
+
+1. Create the backend project with the repository Root Directory set to `backend`. Vercel detects `backend/api/index.py` and uses `backend/requirements.txt`.
+2. Add all variables from [backend/.env.example](backend/.env.example) in the backend project's Vercel project settings. Replace every placeholder with a real value. Do not commit `.env` files or secrets.
+3. Set the backend project's production URL as the GitHub OAuth callback URL, ending in `/api/github/callback`.
+4. Create the frontend project with Root Directory set to `frontend`. Vercel uses [frontend/vercel.json](frontend/vercel.json) to run the Vite build.
+5. Add `VITE_API_URL` to the frontend project's environment variables. Set it to the backend production URL plus `/api`, for example `https://orbit-api.vercel.app/api`.
+6. Set the backend `FRONTEND_URL` to the frontend production URL, then redeploy the backend.
+
+The backend health check is available at `https://<backend-domain>/api/health` after deployment.
+
 ## Environment Variables
 - `backend/.env` (example keys)
 	- `MONGODB_URI` — MongoDB Atlas connection string
 	- `MONGODB_DB` — database name to use within the Atlas cluster
-	- `GOOGLE_API_KEY` or other Gemini credentials used by the backend
-	- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET` — for OAuth (optional)
-	- `DATABASE_URL` — optional if using external Postgres
-	- `MONGODB_URI` — optional MongoDB Atlas connection URI (when using MongoDB for storage)
-	- `MONGODB_DB` — optional MongoDB database name
+	- `JWT_SECRET` — secret used to sign access tokens
+	- `GEMINI_API_KEY` — Gemini API key used by the backend
+	- `GEMINI_MODEL`, `GEMINI_FALLBACK_MODEL`, `GEMINI_RETRY_ATTEMPTS` — optional Gemini settings
+	- `GITHUB_CLIENT_ID`, `GITHUB_CLIENT_SECRET`, `GITHUB_CALLBACK_URL` — OAuth settings
+	- `FRONTEND_URL` — deployed frontend origin used for CORS and redirects
+	- `STATE_SECRET` — secret used to sign OAuth state values
 
 - `frontend/.env` (example keys)
 	- `VITE_API_URL` — backend API base URL, e.g. `http://localhost:8000/api`
-	- `VITE_GEMINI_MODEL` — model selection (if required client-side)
 
 Notes:
 - Never expose `MONGODB_URI`, `JWT_SECRET`, Gemini keys, GitHub secrets, or other server-only values in the frontend. Only publish `VITE_...` values intended for browser use.
