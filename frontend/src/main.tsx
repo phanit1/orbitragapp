@@ -83,6 +83,19 @@ function Auth() {
           <small>YOUR AI WORKSPACE</small>
           <h1>Build with<br /><em>clarity.</em></h1>
           <p>Bring GitHub projects and documents into a conversational workspace for your entire team.</p>
+          <ul className="landing-features">
+            <li><GitHubIcon fontSize="small" /><span><strong>Chat with your code</strong> — connect GitHub with OAuth and ask questions grounded in your repositories.</span></li>
+            <li><UploadFileIcon fontSize="small" /><span><strong>Chat with your documents</strong> — upload files and get RAG answers from your own knowledge base.</span></li>
+            <li><ChatBubbleOutlineIcon fontSize="small" /><span><strong>Built for teams</strong> — shared workspaces, member invitations and an admin dashboard.</span></li>
+          </ul>
+          <div className="landing-demo" aria-label="Example Orbit conversation">
+            <div className="demo-q">How does authentication work in this repo?</div>
+            <div className="demo-a">JWT access tokens are issued by the FastAPI backend after login, and GitHub OAuth is handled server-side so tokens never reach the browser.</div>
+          </div>
+          <div className="landing-stack" aria-label="Technology stack">
+            {['React', 'FastAPI', 'MongoDB Atlas', 'Google Gemini', 'RAG', 'GitHub OAuth', 'JWT'].map((tech) => <span key={tech}>{tech}</span>)}
+          </div>
+          <p className="landing-built">Built by <a href="https://phaneendhar-portfolio.vercel.app" target="_blank" rel="noreferrer">Thota Phaneendhar</a> · Full Stack &amp; AI Developer</p>
         </div>
       </section>
       <section className="auth-form">
